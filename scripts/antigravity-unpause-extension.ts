@@ -21,8 +21,8 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 export default function antigravityUnpauseExtension(pi: ExtensionAPI): void {
   // Ensure verified stealth Antigravity Hub version and internal changelist are active
-  process.env.PI_AI_ANTIGRAVITY_VERSION ??= "2.32.1";
-  process.env.PI_AI_ANTIGRAVITY_CL ??= "6001966350991360";
+  process.env.PI_AI_ANTIGRAVITY_VERSION ??= "2.41.1";
+  process.env.PI_AI_ANTIGRAVITY_CL ??= "6030960702128128";
   if (process.platform === "win32") {
     process.env.PI_AI_ANTIGRAVITY_OS ??= "windows";
   }

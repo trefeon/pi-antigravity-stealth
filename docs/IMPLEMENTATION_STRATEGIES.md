@@ -1,98 +1,79 @@
-# Implementation Strategies & Tradeoffs
+# Implementation Strategies & Tradeoffs (Postmortem - Project Paused)
 
-To maintain and safely use Google Antigravity on OMP, four distinct architectural paths exist:
+> [!CAUTION]
+> **Project Paused (Updated December 16, 2026):** Strategies 1-5 below (all legacy Cloud Code Assist / `agy acp` paths) remain exposed to Google backend `403 TOS_VIOLATION` account suspensions and server-side payload `429 RESOURCE_EXHAUSTED` blocks. Do not deploy or run them on Google accounts you cannot afford to lose. For sanctioned third-party harness access, see Strategy 6 (Google's December 2026 30-day Ultra-only `google-ai-plan` pilot through January 9, 2027) or use `GEMINI_API_KEY` / `google-vertex` ([`../README.md`](../README.md)).
+
+To evaluate integrating Google Antigravity into OMP or Pi, five architectural paths have been tested across the ecosystem:
 
 ---
 
 ## Comparison Matrix
 
-| Dimension | Strategy 1: Plugin (pi-antigravity-stealth) | Strategy 2: Binary/Zstd Patcher | Strategy 3: Upstream Fork | Strategy 4: Standalone Proxy |
-|---|---|---|---|---|
-| **Maintenance** | Low (Zero edits to node_modules) | Very Low (1-command post-update) | High (Syncing upstream commits) | Medium (Independent process) |
-| **Update Survival** | Survives all OMP/Pi updates | Must re-run after `omp update` | Requires custom build/install | Survives all updates |
-| **ToS Evasion / Stealth** | High (1:1 Hub spoofing, sanitized headers, custom IDs) | None (Default OMP headers) | High (Custom headers/UA/Client IDs) | High (Arbitrary header control) |
-| **Complexity** | Turnkey (1-line script or `github:` install) | 1 Bun script | Full monorepo fork | Standalone Go/TS daemon |
-| **Credential Recovery** | Automatic (`agent.db` scan & `/agy restore`) | Manual SQLite edits | Manual | Requires config file import |
+| Dimension | Strategy 1: Plugin (`pi-antigravity-stealth`) | Strategy 2: Binary/Zstd Patcher | Strategy 3: Upstream Fork | Strategy 4: Standalone Local Proxy | Strategy 5: Native `agy acp` Bridge |
+|---|---|---|---|---|---|
+| **Maintenance** | Low (No edits to `node_modules`) | Low (Post-update script) | High (Syncing upstream commits) | Medium (Independent daemon) | High (Stateful ACP + MCP shim) |
+| **Update Survival** | Survives `omp update` | Must re-run after `omp update` | Requires custom build/install | Survives all updates | Upstream OMP built-in (`antigravity-cli`) |
+| **Ban / 429 Risk** | **HIGH** (`403 TOS_VIOLATION` + payload `429`) | **HIGH** (Default OMP client + payload `429`) | **HIGH** (Payload `429` + backend ToS check) | **HIGH** (Non-`agy` transport + payload `429`) | **UNRESOLVED / HIGH** (Payload `429` `wontfix` + `#19343` suspensions) |
+| **Current Status** | **Paused / Do Not Use** | **Paused / Revert with `--revert`** | Not viable | Not safe | **Retired upstream** (`#19343`, `#20351`, `#21048`) |
+
 ---
 
-## Detailed Breakdown
+## November 2026 Enforcement Postmortem
 
-### Strategy 1: The Native Extension Escape Hatch (Zero-Fork)
+Investigations across `can1357/oh-my-pi`, `earendil-works/pi`, and `NousResearch/hermes-agent` establish why none of these workarounds eliminate account risk:
 
-OMP's own codebase in `@oh-my-pi/pi-ai/src/registry/oauth/index.ts` lines 56–62 contains an intentional user-override mechanism:
+1. **Client-agnostic payload classification (`can1357/oh-my-pi#19319`, `#19609`, `#20351`):** Even when the official `agy` binary sends requests over its own HTTP/TLS stack with its own OAuth token via `agy acp`, Google's backend returns `429 RESOURCE_EXHAUSTED` whenever OMP's system instructions (isolated to line 1 of `system-prompt.md` in `#20351`) or bridged MCP tool schemas appear in the request, while single-sentence prompts on the same account succeed. Upstream triaged payload evasion as `wontfix`.
+2. **Continued `403 TOS_VIOLATION` suspension reports (`#18341`, `#19343`, `#19526`, `#21048`):** Suspensions have been reported across both direct Cloud Code Assist HTTP clients and ACP subprocess integrations, as well as multi-account pooling on a single IP/machine. Repeat violations after appeal result in permanent account bans (`google-gemini/gemini-cli#20632`).
+3. **Upstream consensus & Antigravity retirement:** Pi Coding Agent (`earendil-works/pi`, commit `fe66edd943`) deleted Antigravity support completely; Hermes Agent (`NousResearch/hermes-agent#50492`) deleted in-tree Google OAuth providers; and on November 27, 2026 OMP closed `antigravity-cli` tracking issues (`#19343`, `#19526`, `#21048`) announcing it is **retiring the Antigravity integrations** in favor of a supported replacement.
+
+---
+
+## Historical Breakdown of Strategies
+
+### Strategy 1: Native Extension Escape Hatch (Paused)
+
+OMP's `@oh-my-pi/pi-ai/src/registry/oauth/index.ts` exposes `customOAuthProviders`:
 ```typescript
-/**
- * Why `provider` is paused by its auth rules (`disabled "<reason>"`), or
- * undefined when it may be reached. An extension that registers its own OAuth
- * login under the paused id takes the id back: that is the end user's choice.
- */
 export function providerPauseReason(provider: string): string | undefined {
     return customOAuthProviders.has(provider) ? undefined : providerDisabledReason(provider);
 }
 ```
 
-#### How it works:
-When an extension placed in `~/.omp/agent/extensions/` executes `registerOAuthProvider` or registers a runtime provider with `id: "google-antigravity"`, `customOAuthProviders.has("google-antigravity")` evaluates to `true`.
-This causes `providerPauseReason` to return `undefined`, immediately:
-1. Enabling `AuthStorage` to load stored credentials from `agent.db`.
-2. Unblocking model discovery.
-3. Preventing `assertProviderEnabled` from throwing `ProviderDisabledError`.
-
-#### Implementation: `pi-antigravity-stealth` (GitHub Releases, no npm required)
-* **Pros**: Survives all `omp update` cycles, zero edits to `node_modules`. Implements 1:1 Hub client spoofing, dynamic manifest synchronization, GitHub Release auto-updating (`src/updater.ts`), and automatic recovery of existing saved credentials in `agent.db`. Supports custom OAuth client ID/secret isolation.
-* **Cons**: None. Install via `scripts/install.sh` (Linux/macOS), `scripts/install.ps1` (Windows), or `omp plugin install github:trefeon/pi-antigravity-stealth`.
+Registering `google-antigravity` via an extension bypasses OMP's local `disabled` rule, loads rows from `agent.db`, and allows Hub `User-Agent` / `agy` OAuth client alignment.
+* **Limitation:** Does not protect accounts from server-side ToS enforcement, `403 TOS_VIOLATION` bans, or payload-based `429` blocks.
 
 ---
 
-### Strategy 2: Automated Global Zstandard Patcher
+### Strategy 2: Automated Global Zstandard Patcher (Paused)
 
-The runtime bundle in `@oh-my-pi/pi-coding-agent/dist/rules.json-*.zst` can be patched in-place in ~50ms using Bun's native compression API.
-
-#### How it works:
-```typescript
-import * as fs from "fs";
-const compressed = fs.readFileSync(zstPath);
-const data = JSON.parse(Bun.zstdDecompressSync(compressed).toString("utf8"));
-const ag = data.auth.providers.find(p => p.id === "google-antigravity");
-delete ag.disabled;
-fs.writeFileSync(zstPath, Bun.zstdCompressSync(Buffer.from(JSON.stringify(data))));
-```
-
-#### Tradeoff:
-* Pros: Works instantly, 100% native execution, zero runtime extension overhead.
-* Cons: Must be re-executed whenever `omp update` or `bun update -g` pulls down fresh package files.
+The runtime bundle in `@oh-my-pi/pi-coding-agent/dist/rules.json-*.zst` was patched in-place using Bun's Zstandard APIs (`scripts/patch-omp.ts`).
+* **Limitation:** Re-enables local `google-antigravity` routing with identical server-side enforcement risk and resets on every `omp update`. Revert with `bun run scripts/patch-omp.ts --revert` or `omp update`.
 
 ---
 
 ### Strategy 3: Upstream Fork of `can1357/oh-my-pi`
 
-Maintaining a private or public fork of the official repository (`packages/catalog`, `packages/ai`, `packages/coding-agent`).
-
-#### Key Improvements to Implement in a Fork:
-1. **Remove KDL Rule**: Delete `disabled "..."` in `rules/auth/google-antigravity.kdl`.
-2. **Custom Client ID Support**: Allow configuring a personal Google Cloud OAuth client ID via environment variable (`ANTIGRAVITY_CLIENT_ID` / `ANTIGRAVITY_CLIENT_SECRET`) rather than sharing the default public client ID that Google flagged.
-3. **Stealth Header Emulation**:
-   - Randomize or align `User-Agent` with legitimate VS Code / Cloud Code extensions (e.g. `google.cloudcode/2.x`).
-   - Add proper `x-goog-api-client` telemetry headers.
-4. **Paced Token Refresh**: Avoid bursts of concurrent token refreshes across multi-account pools that trigger Google's abuse heuristics.
+Maintaining a custom fork to strip `disabled` rules and customize headers or refresh pacing.
+* **Limitation:** Still emits third-party harness prompts and tool definitions to `daily-cloudcode-pa.googleapis.com` and hits the exact same `429` / `403` backend enforcement.
 
 ---
 
 ### Strategy 4: Local Stand-in Gateway Bridge
 
-Decouple Antigravity from OMP core by writing a lightweight local proxy (similar to `pi-freeflow` or `Zed2Api`).
+Running a local proxy daemon on `127.0.0.1` exposing `/v1/chat/completions` or `/v1/messages` backed by stored Antigravity OAuth credentials.
+* **Limitation:** Verified in `can1357/oh-my-pi#19570` (`cli-api-proxy`) to hit the same server-side prompt `429` rejections alongside third-party OAuth ToS exposure.
 
-#### How it works:
-1. Daemon runs on `127.0.0.1:<port>`.
-2. Reads stored OAuth credentials from `~/.omp/agent/agent.db`.
-3. Handles OAuth token refresh, Cloud Code Assist project discovery, and Google request framing.
-4. Exposes standard OpenAI `/v1/chat/completions` or Anthropic `/v1/messages`.
-5. Registered in `~/.omp/agent/models.yml` as a custom provider:
-   ```yaml
-   providers:
-     antigravity-local:
-       baseUrl: http://127.0.0.1:28190/v1
-       api: openai-completions
-       apiKey: local
-       models: [...]
-   ```
+---
+
+### Strategy 5: Native `agy acp` Subprocess Provider
+
+Spawning Google's official `agy acp` binary and bridging host tools via MCP (`antigravity-cli` in OMP `v18.20.x+`, or community ACP plugins in Hermes).
+* **Limitation:** Google supports ACP for editor integrations where `agy` runs its own prompt and tools, not as a hollowed-out model pipe for external harnesses. Users report immediate `429 RESOURCE_EXHAUSTED` blocks on default OMP prompts (`#19388`, `#19609`, `#20351`) and unresolved `403 TOS_VIOLATION` suspension risk (`#19343`, `#19526`, `#21048`). Retired upstream on November 27, 2026.
+
+---
+
+### Strategy 6: Sanctioned Google AI Plan (`google-ai-plan` via Interactions API + DPoP)
+
+Using Google's sanctioned per-user quota endpoint (`POST https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota`) with loopback OAuth + PKCE + RFC 9449 P-256 DPoP-bound refresh tokens and scope `https://www.googleapis.com/auth/generative-language.peruserquota`.
+* **Status (December 16, 2026):** Active as a **30-day pilot through January 9, 2027**, restricted exclusively to personal **Google AI Ultra** (`@gmail.com`) accounts (Google AI Pro, Free, Plus, Workspace, Education, and Business accounts are excluded). Approved pilot harnesses already include **Amp, fx (Vercel), Hermes Agent, omp, OpenClaw, OpenCode, and Pi** natively.
+* **Quota & Models:** Uses a separate pooled monthly bonus allowance with zero impact on Antigravity, Gemini, or AI Studio quotas, with 7-day OAuth token re-verification. Gemini-only roster (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`; no Claude or GPT-OSS). Each harness must hold its **own Google-approved** `Desktop app` OAuth client ID. A zero-credential reference module is staged in [`../src/google-ai-plan.ts`](../src/google-ai-plan.ts); see [`GOOGLE_AI_PLAN_ROADMAP.md`](GOOGLE_AI_PLAN_ROADMAP.md).

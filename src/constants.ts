@@ -13,8 +13,10 @@ export const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const OAUTH_USERINFO_URL = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json";
 
 export const CALLBACK_PORT = 51121;
+export const CALLBACK_FALLBACK_PORTS: readonly number[] = [51121, 51122, 51123, 51124, 51125];
 export const CALLBACK_PATH = "/oauth-callback";
 export const REDIRECT_URI = `http://127.0.0.1:${CALLBACK_PORT}${CALLBACK_PATH}`;
+export const AGY_OOB_REDIRECT_URI = "https://antigravity.google/oauth-callback";
 
 export const ANTIGRAVITY_SCOPES: readonly string[] = [
   "https://www.googleapis.com/auth/cloud-platform",
@@ -23,15 +25,17 @@ export const ANTIGRAVITY_SCOPES: readonly string[] = [
   "https://www.googleapis.com/auth/cclog",
   "https://www.googleapis.com/auth/experimentsandconfigs",
   "https://www.googleapis.com/auth/aicode",
+  "openid",
 ];
 
 export const MANIFEST_URL =
   "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml";
 
-export const FALLBACK_VERSION = "2.32.1";
-export const FALLBACK_CL = "6001966350991360";
-export const CLI_BASELINE_VERSION = "1.5.9";
+export const FALLBACK_VERSION = "2.41.1";
+export const FALLBACK_CL = "6030960702128128";
+export const CLI_BASELINE_VERSION = "1.5.32";
 export const FALLBACK_PROJECT_ID = "rising-fact-p41fc";
+export const DEFAULT_CONSUMER_PROJECT_ID = "aicode-consumers";
 
 /**
  * Google Antigravity appeal form, surfaced whenever a 403 TOS_VIOLATION ban is detected.

@@ -11,6 +11,7 @@ import { createRequire } from "module";
 import {
   ANTIGRAVITY_ENDPOINT_DAILY,
   APPEAL_FORM_URL,
+  DEFAULT_CONSUMER_PROJECT_ID,
   FALLBACK_PROJECT_ID,
 } from "./constants.ts";
 import { buildHubUserAgent } from "./manifest.ts";
@@ -235,7 +236,7 @@ export function saveAccountToAgentDb(creds: SaveAccountInput): boolean {
     refresh: creds.refresh_token,
     expires: creds.expires_at,
     email: creds.email,
-    projectId: creds.projectId || FALLBACK_PROJECT_ID,
+    projectId: creds.projectId || DEFAULT_CONSUMER_PROJECT_ID,
     authorizedAt: Date.now(),
     ...(creds.oauthClientId ? { oauthClientId: creds.oauthClientId } : {}),
   });
@@ -575,7 +576,10 @@ export async function probeAccountInference(
   if (!token) {
     return { status: "error", message: "No access token available" };
   }
-  const project = account.projectId && account.projectId.length > 0 ? account.projectId : FALLBACK_PROJECT_ID;
+  const project =
+    account.projectId && account.projectId.length > 0 && account.projectId !== FALLBACK_PROJECT_ID
+      ? account.projectId
+      : DEFAULT_CONSUMER_PROJECT_ID;
   const headers = await buildInferenceRequestHeaders(token);
   const envelope = buildAntigravityProbeEnvelope(project, "gemini-3.8-flash-high");
 
@@ -594,7 +598,7 @@ export async function probeAccountInference(
     const isBanned =
       res.status === 403 &&
       (text.includes("violation of Terms of Service") ||
-        text.includes("PERMISSION_DENIED") ||
+        text.includes("TOS_VIOLATION") ||
         text.includes("disabled in this account"));
 
     if (isBanned) {

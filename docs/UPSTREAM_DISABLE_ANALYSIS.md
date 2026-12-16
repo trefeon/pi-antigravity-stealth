@@ -1,12 +1,14 @@
 # Upstream Disable Analysis (PR #18622 Autopsy)
 
+> [!CAUTION]
+> **Project Paused (November 2026):** Do not use `pi-antigravity-stealth` to bypass OMP's provider pause. Unpausing `google-antigravity` via `customOAuthProviders` only removes OMP's client-side guard; it does not prevent Google backend `403 TOS_VIOLATION` account bans or server-side payload `429` blocks ([`#18341`](https://github.com/can1357/oh-my-pi/issues/18341), [`#19319`](https://github.com/can1357/oh-my-pi/issues/19319), [`#19343`](https://github.com/can1357/oh-my-pi/issues/19343), [`#19526`](https://github.com/can1357/oh-my-pi/issues/19526)).
+
 ## 1. Context: Why Upstream Disabled Antigravity
 
 In early November 2026, Google initiated an automated enforcement sweep on Cloud Code Assist (Antigravity) OAuth client usage:
 * **Issue [#18341](https://github.com/can1357/oh-my-pi/issues/18341)**: Users reported receiving `403 PERMISSION_DENIED: This service has been disabled in this account for violation of Terms of Service. Error ID: ...`
 * **Issue [#18499](https://github.com/can1357/oh-my-pi/issues/18499)**: Multiple users requested disabling Antigravity login out-of-the-box so new users wouldn't unintentionally burn their primary Google accounts.
-* **PR [#18622](https://github.com/can1357/oh-my-pi/pull/18622)**: Authored by maintainer `H4vC`, reviewed by `roboomp`, merged into OMP `v18.18.4` (commit `8895c0fa328`).
-* **OMP `v18.18.7` (`e3fde96`)**: Upstream later replaced the hard `disabled` flag with a `login-warning` risk prompt in `google-antigravity.kdl`; `pi-antigravity-stealth` continues to provide live Hub UA/CL alignment, private OAuth client ID support, runtime Argon quota isolation, and automatic `cli.js`/`rules.json` patching across upgrades.
+* **PR [#18622](https://github.com/can1357/oh-my-pi/pull/18622)**: Authored by maintainer `H4vC`, reviewed by `roboomp`, merged into OMP `v18.18.4` (commit `8895c0fa328`). Upstream briefly tested a `login-warning` in `v18.18.7`, then re-applied hard `disabled` on `google-antigravity` in `packages/catalog/src/compat/rules/auth/google-antigravity.kdl` directing users to `GEMINI_API_KEY` or `google-vertex`. Meanwhile, OMP's newer `agy acp` provider (`antigravity-cli`) also received suspension reports in [`#19343`](https://github.com/can1357/oh-my-pi/issues/19343) and [`#19526`](https://github.com/can1357/oh-my-pi/issues/19526) and payload-dependent `429` rejections in [`#19319`](https://github.com/can1357/oh-my-pi/issues/19319).
 ---
 
 ## 2. Technical Mechanics of the Hard-Pause
@@ -89,7 +91,7 @@ The pause is enforced at three distinct interception points:
 
 ---
 
-## 4. The Turnkey Solution: `pi-antigravity-stealth`
+## 4. Historical Extension Mechanism (Paused - Do Not Use)
 
 By registering an OAuth provider under `google-antigravity` via OMP's extension API, `customOAuthProviders.has("google-antigravity")` evaluates to `true`.
 
@@ -100,8 +102,9 @@ export function providerPauseReason(provider: string): string | undefined {
 }
 ```
 
-This immediately:
+Technically, this bypasses OMP's local guard:
 1. Unlocks `providerPauseReason`, allowing OMP's session pool to load stored accounts from `agent.db`.
-2. Re-enables model discovery for all 13 built-in Antigravity models.
-3. Bypasses the login block without patching binary bundles.
-4. Installs cleanly without npm via `scripts/install.sh` (Linux/macOS), `scripts/install.ps1` (Windows), or `omp plugin install github:trefeon/pi-antigravity-stealth`.
+2. Re-enables model discovery for built-in Antigravity models.
+3. Bypasses the local login block without patching binary bundles.
+
+**Why this project remains paused (updated December 16, 2026):** None of those local mechanisms resolve Google's backend enforcement on Cloud Code Assist (`daily-cloudcode-pa`). Accounts authenticated through third-party stealth harnesses remain subject to payload-triggered `429 RESOURCE_EXHAUSTED` blocks and `403 TOS_VIOLATION` suspensions, with repeat offenses resulting in permanent bans. For sanctioned third-party harness usage, personal Google AI Ultra (`@gmail.com`) subscribers can use native `google-ai-plan` in approved pilot harnesses through January 9, 2027 (see [`GOOGLE_AI_PLAN_ROADMAP.md`](GOOGLE_AI_PLAN_ROADMAP.md)); other users should uninstall this plugin and switch to `GEMINI_API_KEY`, `google-vertex`, or official Antigravity apps ([`../README.md`](../README.md)).

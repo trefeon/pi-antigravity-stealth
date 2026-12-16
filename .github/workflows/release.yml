@@ -27,7 +27,7 @@ jobs:
       - name: Typecheck and test
         run: |
           bun run typecheck
-          bun test ./tests/plugin.test.ts
+          bun run test
 
       - name: Build release archives
         run: |

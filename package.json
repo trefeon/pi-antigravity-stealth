@@ -3,7 +3,7 @@
   "version": "1.2.6",
   "type": "module",
   "main": "index.ts",
-  "description": "Stealth Google Antigravity plugin for OMP & Pi: Hub wire spoofing, Argon quota isolation, auto-patching, and saved credential recovery",
+  "description": "PAUSED (Account Suspension Risk): Archived legacy Cloud Code Assist Antigravity plugin for OMP & Pi. Do not install; use native google-ai-plan (AI Ultra pilot), GEMINI_API_KEY, or google-vertex instead.",
   "license": "MIT",
   "author": "trefeon",
   "repository": {
@@ -48,7 +48,7 @@
     ]
   },
   "scripts": {
-    "test": "bun test ./tests/plugin.test.ts",
+    "test": "bun test ./tests",
     "typecheck": "tsc --noEmit",
     "patch": "bun run scripts/patch-omp.ts",
     "link": "omp plugin link .",

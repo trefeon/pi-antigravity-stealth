@@ -385,6 +385,16 @@ function patchRulesData(
     details.push("Removed legacy disabled auth rule on google-antigravity.");
     changed = true;
   }
+
+  if (Array.isArray(ag.login?.scopes)) {
+    const origScopes = ag.login.scopes as string[];
+    const filteredScopes = origScopes.filter((s) => s !== "https://www.googleapis.com/auth/aicode");
+    if (filteredScopes.length !== origScopes.length) {
+      ag.login.scopes = filteredScopes;
+      details.push("Removed unregistered 'https://www.googleapis.com/auth/aicode' from OAuth scopes.");
+      changed = true;
+    }
+  }
   // 1. Ensure gemini-4-hydrogen variant family exists in taxonomy.collapse.variantFamilies
   data.taxonomy ??= {};
   data.taxonomy.collapse ??= {};
@@ -573,6 +583,9 @@ function releasePatchLock(lockPath: string): void {
 function isRulesPatched(data: RulesCatalogData): boolean {
   const ag = data.auth?.providers?.find((p) => p.id === "google-antigravity");
   if (!ag || ag.disabled) return false;
+  if (Array.isArray(ag.login?.scopes) && (ag.login.scopes as string[]).includes("https://www.googleapis.com/auth/aicode")) {
+    return false;
+  }
   const qt = data.behavior?.quotaTiers?.find((q) => q.provider === "google-antigravity");
   if (!qt) return true;
   const hasArgonTier = Boolean(

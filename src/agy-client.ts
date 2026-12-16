@@ -17,6 +17,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
+import { spawnSync } from "child_process";
 import { AGY_CLI_MANIFEST_BASE } from "./constants.ts";
 
 export interface AgyOAuthPair {
@@ -542,4 +543,195 @@ export async function installAgyCli(
   } catch (err) {
     return { status: "failed", error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/**
+ * Ensures the official agy CLI binary is present and up-to-date against Google's
+ * release manifest. If absent, downloads and installs it. If present, checks
+ * whether Google has published a newer release and auto-updates in place.
+ */
+export async function ensureAgyCliUpToDate(options: {
+  platform?: NodeJS.Platform;
+  onProgress?: (message: string) => void;
+  customFetch?: typeof fetch;
+} = {}): Promise<AgyCliInstallResult> {
+  const platform = options.platform ?? process.platform;
+  const progress = options.onProgress ?? (() => {});
+  const fetchImpl = options.customFetch ?? fetch;
+
+  const binPath = defaultAgyBinaryPath(platform);
+  if (!binPath) {
+    progress("Official agy CLI is not installed — auto-downloading from Google release manifest...");
+    return installAgyCli({ platform, onProgress: progress, customFetch: fetchImpl });
+  }
+
+  try {
+    const latest = await fetchLatestAgyCliRelease(platform, fetchImpl);
+    if (!latest) {
+      return { status: "already-current", path: binPath };
+    }
+    const record = readInstallRecord();
+    if (record?.version && record.version !== latest.version) {
+      progress(`Updating agy CLI from v${record.version} to v${latest.version}...`);
+      return installAgyCli({ platform, force: true, onProgress: progress, customFetch: fetchImpl });
+    }
+  } catch {}
+
+  return { status: "already-current", path: binPath };
+}
+
+export interface AgyKeyringCredential {
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  email?: string;
+}
+
+/**
+ * Reads official agy CLI OAuth tokens directly from the OS Keyring:
+ * - Windows: Windows Credential Manager target `gemini:antigravity`, user `antigravity`
+ */
+export function readAgyKeyringCredential(): AgyKeyringCredential | null {
+  if (process.platform === "win32") {
+    const ps = `
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class CredMgr {
+    [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CredRead(string target, int type, int reservedFlag, out IntPtr cred);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern void CredFree(IntPtr cred);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CRED {
+        public int Flags, Type;
+        public string TargetName, Comment;
+        public long LastWritten;
+        public int CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public int Persist, AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias, UserName;
+    }
+
+    public static string Read(string target) {
+        IntPtr p;
+        if (CredRead(target, 1, 0, out p)) {
+            var c = (CRED)Marshal.PtrToStructure(p, typeof(CRED));
+            byte[] b = new byte[c.CredentialBlobSize];
+            Marshal.Copy(c.CredentialBlob, b, 0, c.CredentialBlobSize);
+            CredFree(p);
+            return Encoding.UTF8.GetString(b);
+        }
+        return "";
+    }
+}
+'@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[CredMgr]::Read('gemini:antigravity')
+`;
+    try {
+      const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+        timeout: 5000,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const raw = res.stdout?.trim();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const token = parsed?.token;
+      if (!token?.access_token) return null;
+      return {
+        accessToken: token.access_token,
+        refreshToken: token.refresh_token,
+        expiresIn: token.expires_in,
+        email: parsed.id_token_email,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Writes official agy CLI OAuth tokens to Windows Credential Manager `gemini:antigravity`
+ * so both the official agy binary and OMP stay synchronized.
+ */
+export function writeAgyKeyringCredential(cred: AgyKeyringCredential): boolean {
+  if (process.platform === "win32") {
+    const payload = JSON.stringify({
+      token: {
+        access_token: cred.accessToken,
+        token_type: "Bearer",
+        refresh_token: cred.refreshToken || "",
+        expires_in: cred.expiresIn || 3599,
+        expiry: new Date(Date.now() + (cred.expiresIn || 3599) * 1000).toISOString(),
+      },
+      auth_method: "consumer",
+      id_token_email: cred.email || "",
+    });
+
+    const ps = `
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class CredMgrWrite {
+    [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CredWrite([In] ref CREDENTIAL userCredential, [In] uint flags);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL {
+        public uint Flags, Type;
+        public string TargetName, Comment;
+        public long LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist, AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias, UserName;
+    }
+
+    public static bool Write(string target, string userName, string blobText) {
+        byte[] bytes = Encoding.UTF8.GetBytes(blobText);
+        IntPtr blobPtr = Marshal.AllocHGlobal(bytes.Length);
+        try {
+            Marshal.Copy(bytes, 0, blobPtr, bytes.Length);
+            CREDENTIAL cred = new CREDENTIAL();
+            cred.Flags = 0;
+            cred.Type = 1;
+            cred.TargetName = target;
+            cred.UserName = userName;
+            cred.CredentialBlob = blobPtr;
+            cred.CredentialBlobSize = (uint)bytes.Length;
+            cred.Persist = 2;
+            return CredWrite(ref cred, 0);
+        } finally {
+            Marshal.FreeHGlobal(blobPtr);
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[CredMgrWrite]::Write('gemini:antigravity', 'antigravity', $env:CRED_BLOB)
+`;
+    try {
+      const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+        timeout: 5000,
+        encoding: "utf8",
+        windowsHide: true,
+        env: { ...process.env, CRED_BLOB: payload },
+      });
+      return res.stdout?.trim() === "True";
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }

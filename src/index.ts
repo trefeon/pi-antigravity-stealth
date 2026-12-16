@@ -32,7 +32,8 @@ import {
 } from "./omp-patch.ts";
 import { createAntigravityUsageProvider } from "./usage.ts";
 import { auditHubSignature, formatWireAudit } from "./audit.ts";
-import { APPEAL_FORM_URL, PUBLIC_SHARED_OAUTH_CLIENT_ID_PREFIX } from "./constants.ts";
+import { APPEAL_FORM_URL, DEFAULT_CONSUMER_PROJECT_ID, PUBLIC_SHARED_OAUTH_CLIENT_ID_PREFIX } from "./constants.ts";
+import { readAgyKeyringCredential } from "./agy-client.ts";
 import {
   auditAndQuarantineAccounts,
   findAgentDbPaths,
@@ -85,6 +86,7 @@ export const AGY_SUBCOMMANDS: readonly AgySubcommandDef[] = [
   { name: "check", usage: "[--no-quarantine]", description: "Probe live inference health and auto-remove banned 403 accounts" },
   { name: "appeal", description: "Open the Google appeal form for ToS-suspended accounts" },
   { name: "install-cli", usage: "[--force]", description: "Download and install the official agy CLI for first-party OAuth" },
+  { name: "sync", description: "Sync official agy CLI credential from OS Keyring into agent.db" },
   { name: "usage", usage: "[email|id]", takesArgs: true, description: "Show live 5h/weekly quota % per pool" },
   { name: "tier", usage: "[email|id]", takesArgs: true, description: "Probe account tier and Hydrogen entitlement" },
   { name: "login", usage: "[--paste]", description: "Authenticate a Google account (--paste for headless SSH)" },
@@ -783,17 +785,45 @@ export default async function antigravityPlugin(pi: ExtensionAPI): Promise<void>
           return;
         }
 
+        if (subcmd === "sync") {
+          notify("Checking official agy CLI Keyring for Antigravity credentials...");
+          const keyring = readAgyKeyringCredential();
+          if (!keyring?.accessToken) {
+            notify(
+              "No official agy CLI credential found in OS Keyring / Windows Credential Manager.\nSign in via 'agy' CLI in your terminal or use '/agy login'.",
+              "warning"
+            );
+            return;
+          }
+          const saved = saveAccountToAgentDb({
+            access_token: keyring.accessToken,
+            refresh_token: keyring.refreshToken,
+            expires_at: Date.now() + (keyring.expiresIn || 3600) * 1000 - 300000,
+            projectId: DEFAULT_CONSUMER_PROJECT_ID,
+            email: keyring.email,
+          });
+          notify(
+            saved
+              ? `Successfully synced official agy CLI credential for ${maskEmail(keyring.email || "User")} into agent.db!`
+              : `Found agy CLI credential for ${maskEmail(keyring.email || "User")}, but could not write agent.db.`,
+            saved ? "info" : "error"
+          );
+          return;
+        }
+
         if (subcmd === "login") {
           const usePastePrompt = parts.includes("--paste") || parts.includes("--manual");
-          notify("Starting Antigravity OAuth sign-in...");
+          const useOob = parts.includes("--oob") || parts.includes("--cli") || usePastePrompt;
+          notify("Starting Antigravity official sign-in flow...");
           try {
             const creds = await loginWithBrowser({
+              useOob,
               openBrowser: !usePastePrompt,
               onAuth: (info) => {
                 notify(`Open OAuth URL in browser:\n${info.url}\n${info.instructions || ""}`);
               },
               onProgress: (msg) => notify(`  [OAuth] ${msg}`),
-              ...(usePastePrompt && ctx?.ui?.input
+              ...(ctx?.ui?.input
                 ? {
                     onPrompt: async (prompt) => {
                       const val = await ctx.ui!.input!(prompt.message, prompt.placeholder);

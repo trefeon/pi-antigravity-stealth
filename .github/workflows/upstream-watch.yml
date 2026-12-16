@@ -1,15 +1,13 @@
 name: Antigravity Upstream Drift Watcher
 
 on:
-  schedule:
-    # Run daily at 06:00 UTC
-    - cron: '0 6 * * *'
+  # Scheduled daily runs are disabled while the repository is paused for account safety.
   workflow_dispatch:
     inputs:
       auto_release:
         description: 'Automatically commit, tag, and publish a GitHub Release when synced baselines pass all gates'
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -51,7 +49,7 @@ jobs:
         run: |
           bun install
           bun run typecheck
-          bun test ./tests/plugin.test.ts
+          bun run test
           bash -n scripts/install.sh scripts/agy-omp.sh
           bun run scripts/check-upstream-drift.ts --verify-patch
 

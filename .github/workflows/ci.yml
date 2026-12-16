@@ -33,7 +33,7 @@ jobs:
         run: bun run typecheck
 
       - name: Run unit tests
-        run: bun test ./tests/plugin.test.ts
+        run: bun run test
 
       - name: Validate shell scripts
         run: bash -n scripts/install.sh scripts/agy-omp.sh

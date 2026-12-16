@@ -7,10 +7,13 @@ import antigravityPlugin, {
 } from "../src/index.ts";
 import { buildHubUserAgent, getLiveHubVersion } from "../src/manifest.ts";
 import {
+  buildOAuthUrl,
+  closeActiveLoginServer,
   escapeHtml,
   getEffectiveClientId,
   getEffectiveClientSecret,
   loadAntigravityEnvFiles,
+  loginWithBrowser,
   parseOAuthCallbackInput,
   resolveBrowserLaunch,
 } from "../src/auth.ts";
@@ -23,8 +26,8 @@ import {
   revertOmpPatch,
 } from "../src/omp-patch.ts";
 import { applyUpstreamSync } from "../scripts/check-upstream-drift.ts";
-import { FALLBACK_PROJECT_ID } from "../src/constants.ts";
-import { type AntigravityUsageProvider, sanitizeAntigravityUsageReport } from "../src/usage.ts";
+import { ANTIGRAVITY_SCOPES, CALLBACK_FALLBACK_PORTS, FALLBACK_PROJECT_ID } from "../src/constants.ts";
+import { type AntigravityUsageProvider, type UsageLimitLike, sanitizeAntigravityUsageReport } from "../src/usage.ts";
 import {
   auditAndQuarantineAccounts,
   buildAntigravityProbeEnvelope,
@@ -207,6 +210,172 @@ describe("pi-antigravity-stealth Plugin", () => {
     expect(argonLimits[0]?.id).toBe("google-antigravity:google-argon:default:gemini-argon-wtu-weekly");
   });
 
+  it("aggregates raw 28-model All Models quota into canonical 5-Hour, Weekly, Gemini, Claude & GPT, and Argon pools", () => {
+    const raw28ModelBuckets = [
+      { bucketId: "gemini-4-carbon-medium", displayName: "Gemini 4 Carbon (Medium)", remainingFraction: 1 },
+      { bucketId: "gemini-4-carbon-high", displayName: "Gemini 4 Carbon (High)", remainingFraction: 1 },
+      { bucketId: "gemini-4-carbon-low", displayName: "Gemini 4 Carbon (Low)", remainingFraction: 1 },
+      { bucketId: "gemini-4-hydrogen-high", displayName: "Gemini 4 Hydrogen (High)", remainingFraction: 1 },
+      { bucketId: "gemini-4-hydrogen-medium", displayName: "Gemini 4 Hydrogen (Medium)", remainingFraction: 1 },
+      { bucketId: "gemini-4-hydrogen-low", displayName: "Gemini 4 Hydrogen (Low)", remainingFraction: 1 },
+      { bucketId: "gemini-4-argon-medium", displayName: "Gemini 4 Argon (Medium)", remainingFraction: 1 },
+      { bucketId: "gemini-4-argon-high", displayName: "Gemini 4 Argon (High)", remainingFraction: 1 },
+      { bucketId: "gemini-4-argon-low", displayName: "Gemini 4 Argon (Low)", remainingFraction: 1 },
+      { bucketId: "gemini-3.8-flash-medium", displayName: "Gemini 3.8 Flash (Medium)", remainingFraction: 1 },
+      { bucketId: "gemini-3.8-flash-high", displayName: "Gemini 3.8 Flash (High)", remainingFraction: 1 },
+      { bucketId: "gemini-3.8-flash-low", displayName: "Gemini 3.8 Flash (Low)", remainingFraction: 1 },
+      { bucketId: "gemini-3.7-flash-medium", displayName: "Gemini 3.7 Flash (Medium)", remainingFraction: 1 },
+      { bucketId: "gemini-3.7-flash-high", displayName: "Gemini 3.7 Flash (High)", remainingFraction: 1 },
+      { bucketId: "gemini-3.7-flash-low", displayName: "Gemini 3.7 Flash (Low)", remainingFraction: 1 },
+      { bucketId: "gemini-3.6-flash-medium", displayName: "Gemini 3.6 Flash (Medium)", remainingFraction: 1 },
+      { bucketId: "gemini-3.6-flash-high", displayName: "Gemini 3.6 Flash (High)", remainingFraction: 1 },
+      { bucketId: "gemini-3.6-flash-low", displayName: "Gemini 3.6 Flash (Low)", remainingFraction: 1 },
+      { bucketId: "gemini-3.1-pro-low", displayName: "Gemini 3.1 Pro (Low)", remainingFraction: 1 },
+      { bucketId: "gemini-3.1-pro-high", displayName: "Gemini 3.1 Pro (High)", remainingFraction: 1 },
+      { bucketId: "claude-opus-5-5-max", displayName: "Claude Opus 5.5 (Max)", remainingFraction: 1 },
+      { bucketId: "claude-opus-5-5-high", displayName: "Claude Opus 5.5 (High)", remainingFraction: 1 },
+      { bucketId: "claude-opus-5-5-medium", displayName: "Claude Opus 5.5 (Medium)", remainingFraction: 1 },
+      { bucketId: "claude-opus-5-5-low", displayName: "Claude Opus 5.5 (Low)", remainingFraction: 1 },
+      { bucketId: "claude-sonnet-5-5-max", displayName: "Claude Sonnet 5.5 (Max)", remainingFraction: 1 },
+      { bucketId: "claude-sonnet-5-5-high", displayName: "Claude Sonnet 5.5 (High)", remainingFraction: 1 },
+      { bucketId: "claude-sonnet-5-5-medium", displayName: "Claude Sonnet 5.5 (Medium)", remainingFraction: 1 },
+      { bucketId: "claude-sonnet-5-5-low", displayName: "Claude Sonnet 5.5 (Low)", remainingFraction: 1 },
+    ];
+
+    // Raw report as produced by built-in OMP fetchUsage
+    const rawLimits: UsageLimitLike[] = raw28ModelBuckets.map((b) => ({
+      id: `google-antigravity:google:default:${b.bucketId}`,
+      label: b.bucketId.includes("claude") ? "All Models" : "Gemini",
+      window: { id: b.displayName, label: b.displayName },
+      amount: { unit: "percent", remainingFraction: b.remainingFraction },
+      scope: { provider: "google-antigravity", projectId: "test-proj", accountId: "acc-123" },
+      status: "ok",
+    }));
+
+    const sanitized = sanitizeAntigravityUsageReport({
+      provider: "google-antigravity",
+      fetchedAt: Date.now(),
+      limits: rawLimits,
+      metadata: { projectId: "test-proj", accountId: "acc-123" },
+      raw: { groups: [{ displayName: "All Models", buckets: raw28ModelBuckets }] },
+    });
+
+    // Exactly 7 limits (Gemini 5h & weekly, Argon weekly, Claude 5h & weekly for anthropic and openai)
+    expect(sanitized.limits.length).toBe(7);
+
+    // 1. Gemini (5-Hour & Weekly)
+    const gemini5h = sanitized.limits.find((l) => l.id === "google-antigravity:google:default:5h");
+    const geminiWeekly = sanitized.limits.find((l) => l.id === "google-antigravity:google:default:weekly");
+    expect(gemini5h).toBeDefined();
+    expect(gemini5h?.label).toBe("Gemini");
+    expect(gemini5h?.window?.label).toBe("5-Hour");
+    expect(gemini5h?.amount.remainingFraction).toBe(1);
+
+    expect(geminiWeekly).toBeDefined();
+    expect(geminiWeekly?.label).toBe("Gemini");
+    expect(geminiWeekly?.window?.label).toBe("Weekly");
+    expect(geminiWeekly?.amount.remainingFraction).toBe(1);
+
+    // 2. Gemini (Argon) (Weekly)
+    const argonWeekly = sanitized.limits.find((l) => l.id === "google-antigravity:google-argon:default:weekly");
+    expect(argonWeekly).toBeDefined();
+    expect(argonWeekly?.label).toBe("Gemini (Argon)");
+    expect(argonWeekly?.window?.label).toBe("Weekly");
+    expect(argonWeekly?.amount.remainingFraction).toBe(1);
+
+    // 3. Claude & GPT (shared) (5-Hour & Weekly)
+    const claudeAnthropic5h = sanitized.limits.find((l) => l.id === "google-antigravity:anthropic:default:5h");
+    const claudeOpenai5h = sanitized.limits.find((l) => l.id === "google-antigravity:openai:default:5h");
+    expect(claudeAnthropic5h).toBeDefined();
+    expect(claudeOpenai5h).toBeDefined();
+    expect(claudeAnthropic5h?.label).toBe("Claude & GPT (shared)");
+    expect(claudeAnthropic5h?.window?.label).toBe("5-Hour");
+    expect(claudeAnthropic5h?.scope?.shared).toBe(true);
+    expect(claudeAnthropic5h?.scope?.sharedGroup).toBe("third-party:5h");
+    expect(claudeOpenai5h?.scope?.sharedGroup).toBe("third-party:5h");
+
+    const claudeAnthropicWk = sanitized.limits.find((l) => l.id === "google-antigravity:anthropic:default:weekly");
+    const claudeOpenaiWk = sanitized.limits.find((l) => l.id === "google-antigravity:openai:default:weekly");
+    expect(claudeAnthropicWk).toBeDefined();
+    expect(claudeOpenaiWk).toBeDefined();
+    expect(claudeAnthropicWk?.label).toBe("Claude & GPT (shared)");
+    expect(claudeAnthropicWk?.window?.label).toBe("Weekly");
+    expect(claudeAnthropicWk?.scope?.sharedGroup).toBe("third-party:weekly");
+    expect(claudeOpenaiWk?.scope?.sharedGroup).toBe("third-party:weekly");
+
+    // Verify OMP dashboard (Yii) groups these into EXACTLY 5 distinct cards
+    const yiiGroups = new Map<string, unknown>();
+    for (const lim of sanitized.limits) {
+      const windowId = lim.window?.id ?? (lim.scope?.windowId as string) ?? "default";
+      const groupKey =
+        (lim.scope?.sharedGroup as string) ?? `${lim.label}|${windowId}|${lim.id}`;
+      yiiGroups.set(groupKey, lim);
+    }
+    expect(yiiGroups.size).toBe(5);
+    expect([...yiiGroups.keys()]).toContain("third-party:5h");
+    expect([...yiiGroups.keys()]).toContain("third-party:weekly");
+  });
+
+  it("correctly aggregates active usage, reset times, and bottlenecks into canonical quota pools", () => {
+    const futureReset5h = Date.now() + 2 * 3600 * 1000; // in 2 hours
+    const futureResetWk = Date.now() + 4 * 24 * 3600 * 1000; // in 4 days
+
+    const limits = [
+      {
+        id: "google-antigravity:google:default:gemini-3.8-flash-high",
+        label: "Gemini",
+        window: { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)", resetsAt: futureReset5h },
+        amount: { unit: "percent", remainingFraction: 0.65 },
+        status: "ok",
+      },
+      {
+        id: "google-antigravity:google:default:gemini-4-carbon-medium",
+        label: "Gemini",
+        window: { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)", resetsAt: futureResetWk },
+        amount: { unit: "percent", remainingFraction: 0.85 },
+        status: "ok",
+      },
+      {
+        id: "google-antigravity:google:default:gemini-4-argon-high",
+        label: "Gemini 4 Argon (High)",
+        window: { id: "gemini-4-argon-high", label: "Gemini 4 Argon (High)", resetsAt: futureResetWk },
+        amount: { unit: "percent", remainingFraction: 0 },
+        status: "exhausted",
+      },
+      {
+        id: "google-antigravity:default:default:claude-opus-5-5-max",
+        label: "All Models",
+        window: { id: "claude-opus-5-5-max", label: "Claude Opus 5.5 (Max)", resetsAt: futureReset5h },
+        amount: { unit: "percent", remainingFraction: 0.4 },
+        status: "ok",
+      },
+    ];
+
+    const sanitized = sanitizeAntigravityUsageReport({
+      provider: "google-antigravity",
+      fetchedAt: Date.now(),
+      limits,
+      metadata: { projectId: "test-proj" },
+    });
+
+    const gemini5h = sanitized.limits.find((l) => l.id === "google-antigravity:google:default:5h");
+    const geminiWk = sanitized.limits.find((l) => l.id === "google-antigravity:google:default:weekly");
+    const argonWk = sanitized.limits.find((l) => l.id === "google-antigravity:google-argon:default:weekly");
+    const claude5h = sanitized.limits.find((l) => l.id === "google-antigravity:anthropic:default:5h");
+
+    expect(gemini5h?.amount.remainingFraction).toBe(0.65);
+    expect(gemini5h?.window?.resetsAt).toBe(futureReset5h);
+
+    expect(geminiWk?.amount.remainingFraction).toBe(0.85);
+    expect(geminiWk?.window?.resetsAt).toBe(futureResetWk);
+
+    expect(argonWk?.amount.remainingFraction).toBe(0);
+    expect(argonWk?.status).toBe("exhausted");
+
+    expect(claude5h?.amount.remainingFraction).toBe(0.4);
+    expect(claude5h?.window?.resetsAt).toBe(futureReset5h);
+  });
+
   it("registers google-antigravity with usage override and oauth without overriding built-in baseUrl", async () => {
     let registeredId = "";
     let registeredOptions: Record<string, unknown> | undefined;
@@ -327,6 +496,103 @@ describe("pi-antigravity-stealth Plugin", () => {
     expect(() =>
       parseOAuthCallbackInput("http://127.0.0.1:51121/oauth-callback?code=abc&state=wrong", "st1")
     ).toThrow("OAuth state verification failed");
+  });
+
+  it("builds valid OAuth URL matching official agy CLI scopes and filters restricted scopes for 884354919052", () => {
+    expect(ANTIGRAVITY_SCOPES).toContain("https://www.googleapis.com/auth/aicode");
+    expect(ANTIGRAVITY_SCOPES).toContain("openid");
+
+    // Client 884354919052- filters out aicode/openid to prevent Google 403 restricted_client
+    const agyCliUrl = buildOAuthUrl({
+      clientId: "884354919052-fakeagyclient0000000000000000000.apps.googleusercontent.com",
+      redirectUri: "http://localhost:51121/auth/callback",
+      state: "test-state",
+      codeChallenge: "test-challenge",
+    });
+    expect(agyCliUrl.searchParams.get("client_id")).toBe(
+      "884354919052-fakeagyclient0000000000000000000.apps.googleusercontent.com"
+    );
+    const agyScopes = (agyCliUrl.searchParams.get("scope") || "").split(" ");
+    expect(agyScopes).not.toContain("https://www.googleapis.com/auth/aicode");
+    expect(agyScopes).not.toContain("openid");
+
+    // Legacy shared client 1071006060591- preserves all scopes including aicode and openid
+    const officialUrl = buildOAuthUrl({
+      clientId: "1071006060591-fakesharedclient000000000000000.apps.googleusercontent.com",
+      redirectUri: "https://antigravity.google/oauth-callback",
+      state: "test-state",
+      codeChallenge: "test-challenge",
+    });
+    const officialScopes = (officialUrl.searchParams.get("scope") || "").split(" ");
+    expect(officialScopes).toContain("https://www.googleapis.com/auth/aicode");
+    expect(officialScopes).toContain("openid");
+  });
+
+  it("resolves redirect URI with custom port fallback", () => {
+    expect(
+      resolveRedirectUri({ clientId: "id", clientSecret: "sec", source: "builtin" }, 51122)
+    ).toBe("http://127.0.0.1:51122/oauth-callback");
+    expect(
+      resolveRedirectUri({ clientId: "id", clientSecret: "sec", source: "agy" }, 51122)
+    ).toBe("http://localhost:51122/auth/callback");
+  });
+
+  it("handles port fallback and in-process server replacement during loginWithBrowser", async () => {
+    const prevId = process.env.ANTIGRAVITY_CLIENT_ID;
+    const prevSecret = process.env.ANTIGRAVITY_CLIENT_SECRET;
+    process.env.ANTIGRAVITY_CLIENT_ID = "884354919052-dummy.apps.googleusercontent.com";
+    process.env.ANTIGRAVITY_CLIENT_SECRET = "dummy-secret";
+
+    const controller1 = new AbortController();
+    let onAuth1Resolved!: (url: string) => void;
+    const authUrl1Promise = new Promise<string>((r) => {
+      onAuth1Resolved = r;
+    });
+
+    try {
+      // First login attempt
+      const promise1 = loginWithBrowser({
+        openBrowser: false,
+        signal: controller1.signal,
+        onAuth: (info) => {
+          onAuth1Resolved(info.url);
+        },
+      });
+
+      const authUrl1 = await authUrl1Promise;
+      expect(authUrl1).toBeTruthy();
+      expect(authUrl1).toContain("client_id=884354919052-dummy");
+
+      // Second login attempt in same process should clean up first without EADDRINUSE
+      const controller2 = new AbortController();
+      let onAuth2Resolved!: (url: string) => void;
+      const authUrl2Promise = new Promise<string>((r) => {
+        onAuth2Resolved = r;
+      });
+
+      const promise2 = loginWithBrowser({
+        openBrowser: false,
+        signal: controller2.signal,
+        onAuth: (info) => {
+          onAuth2Resolved(info.url);
+        },
+      });
+
+      const authUrl2 = await authUrl2Promise;
+      expect(authUrl2).toBeTruthy();
+
+      // promise1 should be superseded
+      await expect(promise1).rejects.toThrow("Superseded");
+
+      controller2.abort();
+      await expect(promise2).rejects.toThrow("cancelled");
+    } finally {
+      closeActiveLoginServer();
+      if (prevId !== undefined) process.env.ANTIGRAVITY_CLIENT_ID = prevId;
+      else delete process.env.ANTIGRAVITY_CLIENT_ID;
+      if (prevSecret !== undefined) process.env.ANTIGRAVITY_CLIENT_SECRET = prevSecret;
+      else delete process.env.ANTIGRAVITY_CLIENT_SECRET;
+    }
   });
 
   it("registers cleanly on Pi hosts where pi.logger is absent", async () => {
@@ -578,7 +844,21 @@ describe("pi-antigravity-stealth Plugin", () => {
       const writeFakeOmp = (version: string, zstName: string) => {
         fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "@oh-my-pi/pi-coding-agent", version }));
         const rules = {
-          auth: { providers: [{ id: "google-antigravity", loginWarning: "warn" }] },
+          auth: {
+            providers: [
+              {
+                id: "google-antigravity",
+                loginWarning: "warn",
+                login: {
+                  scopes: [
+                    "https://www.googleapis.com/auth/cloud-platform",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                    "https://www.googleapis.com/auth/aicode",
+                  ],
+                },
+              },
+            ],
+          },
           behavior: {
             quotaTiers: [
               {
@@ -614,6 +894,10 @@ describe("pi-antigravity-stealth Plugin", () => {
       );
       const googleTier = agTiers?.tiers?.find((t: { label: string }) => t.label === "google");
       expect(googleTier?.models).toContain("gemini-4-hydrogen");
+      expect(patchedRules.auth?.providers?.[0]?.login?.scopes).toEqual([
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+      ]);
       expect(checkCliCompatibility(fs.readFileSync(path.join(distDir, "cli.js"), "utf8"))).toEqual({
         summary: "patched",
         resolveOAuth: "patched",

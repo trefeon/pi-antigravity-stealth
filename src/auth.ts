@@ -13,10 +13,14 @@ import * as crypto from "crypto";
 import { execFile } from "child_process";
 import {
   AGY_CALLBACK_PATH,
+  AGY_CLI_OAUTH_CLIENT_ID_PREFIX,
+  AGY_OOB_REDIRECT_URI,
   ANTIGRAVITY_ENDPOINT_DAILY,
   ANTIGRAVITY_SCOPES,
+  CALLBACK_FALLBACK_PORTS,
   CALLBACK_PATH,
   CALLBACK_PORT,
+  DEFAULT_CONSUMER_PROJECT_ID,
   FALLBACK_PROJECT_ID,
   OAUTH_AUTH_URL,
   OAUTH_TOKEN_URL,
@@ -26,11 +30,12 @@ import {
 import { buildHubUserAgent } from "./manifest.ts";
 import { getBuiltinAntigravityClientCredentials } from "./omp-builtin.ts";
 import {
-  defaultAgyBinaryPath,
   defaultAgyCachePath,
+  ensureAgyCliUpToDate,
   invalidateAgyClientCache,
   readAgyClientCache,
   resolveAgyOAuthPair,
+  writeAgyKeyringCredential,
 } from "./agy-client.ts";
 import { recordCredentialClient } from "./accounts.ts";
 
@@ -53,6 +58,7 @@ export interface BrowserLoginCallbacks {
   onManualCodeInput?: () => Promise<string>;
   openBrowser?: boolean;
   signal?: AbortSignal;
+  useOob?: boolean;
 }
 
 export function parseOAuthCallbackInput(rawInput: string, expectedState: string): { code: string } {
@@ -97,6 +103,32 @@ export function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+export interface BuildOAuthUrlOptions {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  codeChallenge: string;
+  scopes?: readonly string[];
+}
+
+export function buildOAuthUrl(options: BuildOAuthUrlOptions): URL {
+  const authUrl = new URL(OAUTH_AUTH_URL);
+  authUrl.searchParams.set("client_id", options.clientId);
+  authUrl.searchParams.set("redirect_uri", options.redirectUri);
+  authUrl.searchParams.set("response_type", "code");
+  const rawScopes = options.scopes ?? ANTIGRAVITY_SCOPES;
+  const scopes = options.clientId.startsWith(AGY_CLI_OAUTH_CLIENT_ID_PREFIX)
+    ? rawScopes.filter((s) => s !== "https://www.googleapis.com/auth/aicode" && s !== "openid")
+    : rawScopes;
+  authUrl.searchParams.set("scope", scopes.join(" "));
+  authUrl.searchParams.set("code_challenge", options.codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  authUrl.searchParams.set("state", options.state);
+  authUrl.searchParams.set("access_type", "offline");
+  authUrl.searchParams.set("prompt", "select_account consent");
+  return authUrl;
+}
+
 export function getEffectiveClientId(): string {
   return process.env.ANTIGRAVITY_CLIENT_ID?.trim() || "";
 }
@@ -134,11 +166,11 @@ export function isUsingAgyClientOAuth(resolved?: ResolvedOAuthClient): boolean {
  * (`AGY_CALLBACK_PATH`); every other client keeps the historical
  * `http://127.0.0.1:<port>/oauth-callback` route.
  */
-export function resolveRedirectUri(resolved?: ResolvedOAuthClient): string {
+export function resolveRedirectUri(resolved?: ResolvedOAuthClient, port: number = CALLBACK_PORT): string {
   if (isUsingAgyClientOAuth(resolved)) {
-    return `http://localhost:${CALLBACK_PORT}${AGY_CALLBACK_PATH}`;
+    return `http://localhost:${port}${AGY_CALLBACK_PATH}`;
   }
-  return REDIRECT_URI;
+  return `http://127.0.0.1:${port}${CALLBACK_PATH}`;
 }
 
 export function resolveOAuthClientCredentials(): ResolvedOAuthClient {
@@ -223,6 +255,27 @@ export function loadAntigravityEnvFiles(pathsOverride?: string[]): number {
   return loaded;
 }
 
+let activeLoginServer: http.Server | null = null;
+let activeLoginAbort: (() => void) | null = null;
+
+export function closeActiveLoginServer(): void {
+  if (activeLoginServer) {
+    try {
+      if (typeof (activeLoginServer as any).closeAllConnections === "function") {
+        (activeLoginServer as any).closeAllConnections();
+      }
+      activeLoginServer.close();
+    } catch {}
+    activeLoginServer = null;
+  }
+  if (activeLoginAbort) {
+    try {
+      activeLoginAbort();
+    } catch {}
+    activeLoginAbort = null;
+  }
+}
+
 export async function loginWithBrowser(
   callbacksOrProgress?: ((message: string) => void) | BrowserLoginCallbacks
 ): Promise<AntigravityCredentials> {
@@ -231,25 +284,43 @@ export async function loginWithBrowser(
       ? { onProgress: callbacksOrProgress }
       : callbacksOrProgress ?? {};
 
+  // Cancel and clean up any in-flight login server in the current process
+  if (activeLoginServer) {
+    const prev = activeLoginServer;
+    activeLoginServer = null;
+    if (activeLoginAbort) {
+      try {
+        activeLoginAbort();
+      } catch {}
+      activeLoginAbort = null;
+    }
+    try {
+      if (typeof (prev as any).closeAllConnections === "function") {
+        (prev as any).closeAllConnections();
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 500);
+        prev.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    } catch {}
+  }
+
   try {
-    // Auto-install the official agy CLI when no first-party OAuth pair can be
-    // resolved on this host (no binary, no cache, no custom env): login is the
-    // natural consent point — the operator asked to sign in, so fetching the
-    // official client that makes that sign-in 1:1 is in-scope. Disable with
-    // ANTIGRAVITY_SKIP_CLI_INSTALL=1.
+    // Auto-download or auto-update the official agy CLI from release manifest
     if (!hasCustomOAuthClient() && !process.env.ANTIGRAVITY_SKIP_CLI_INSTALL) {
-      const cached = readAgyClientCache(defaultAgyCachePath());
-      if (!cached && !defaultAgyBinaryPath()) {
-        callbacks.onProgress?.("No first-party OAuth client available — installing the official agy CLI...");
-        const { installAgyCli } = await import("./agy-client.ts");
-        const result = await installAgyCli({ onProgress: (m) => callbacks.onProgress?.(m) });
-        if (result.status === "failed") {
-          callbacks.onProgress?.(`agy CLI install skipped: ${result.error}`);
-        }
+      callbacks.onProgress?.("Checking official agy CLI installation and updates...");
+      const upRes = await ensureAgyCliUpToDate({ onProgress: (m) => callbacks.onProgress?.(m) });
+      if (upRes.status === "installed") {
+        callbacks.onProgress?.(`Installed official agy CLI v${upRes.version}.`);
       }
     }
     await ensureAgyOAuthClientCached();
   } catch {}
+
+
   const { clientId, clientSecret } = resolveOAuthClientCredentials();
   if (!clientId || !clientSecret) {
     throw new Error(
@@ -273,27 +344,26 @@ export async function loginWithBrowser(
     .replace(/=/g, "");
   const state = crypto.randomBytes(16).toString("hex");
 
-  const redirectUri = resolveRedirectUri();
-
-  const authUrl = new URL(OAUTH_AUTH_URL);
-  authUrl.searchParams.set("client_id", clientId);
-  authUrl.searchParams.set("redirect_uri", redirectUri);
-  authUrl.searchParams.set("response_type", "code");
-  authUrl.searchParams.set("scope", ANTIGRAVITY_SCOPES.join(" "));
-  authUrl.searchParams.set("code_challenge", challenge);
-  authUrl.searchParams.set("code_challenge_method", "S256");
-  authUrl.searchParams.set("state", state);
-  authUrl.searchParams.set("access_type", "offline");
-  authUrl.searchParams.set("prompt", "consent");
-
   const { promise, resolve, reject } = Promise.withResolvers<AntigravityCredentials>();
   let settled = false;
+  let server: http.Server | null = null;
+  let timeoutId: NodeJS.Timeout | null = null;
 
   const cleanup = () => {
     callbacks.signal?.removeEventListener("abort", cleanupAbort);
-    try {
-      server.close();
-    } catch {}
+    if (timeoutId) clearTimeout(timeoutId);
+    if (server) {
+      try {
+        if (typeof (server as any).closeAllConnections === "function") {
+          (server as any).closeAllConnections();
+        }
+        server.close();
+      } catch {}
+      if (activeLoginServer === server) {
+        activeLoginServer = null;
+      }
+    }
+    if (activeLoginAbort) activeLoginAbort = null;
   };
 
   const fail = (err: unknown) => {
@@ -311,6 +381,9 @@ export async function loginWithBrowser(
     throw new Error("Antigravity login cancelled.");
   }
   callbacks.signal?.addEventListener("abort", cleanupAbort, { once: true });
+
+  let boundPort = CALLBACK_PORT;
+  let redirectUri = resolveRedirectUri(undefined, boundPort);
 
   const completeWithCode = async (code: string) => {
     if (settled) return;
@@ -370,7 +443,7 @@ export async function loginWithBrowser(
       } catch {}
 
       callbacks.onProgress?.("Discovering Cloud Code Assist project...");
-      let projectId = FALLBACK_PROJECT_ID;
+      let projectId = DEFAULT_CONSUMER_PROJECT_ID;
       try {
         const projRes = await fetch(`${ANTIGRAVITY_ENDPOINT_DAILY}/v1internal:loadCodeAssist`, {
           method: "POST",
@@ -398,6 +471,15 @@ export async function loginWithBrowser(
         }
       } catch {}
 
+      try {
+        writeAgyKeyringCredential({
+          accessToken,
+          refreshToken,
+          expiresIn,
+          email,
+        });
+      } catch {}
+
       resolve({
         access_token: accessToken,
         refresh_token: refreshToken,
@@ -412,9 +494,9 @@ export async function loginWithBrowser(
     }
   };
 
-  const server = http.createServer((req, res) => {
+  const requestHandler = (req: http.IncomingMessage, res: http.ServerResponse) => {
     try {
-      const reqUrl = new URL(req.url || "", `http://127.0.0.1:${CALLBACK_PORT}`);
+      const reqUrl = new URL(req.url || "", `http://127.0.0.1:${boundPort}`);
       // The agy CLI registers `/auth/callback`; the legacy stealth flow used
       // `/oauth-callback`. Accept both so either redirect shape completes.
       if (reqUrl.pathname !== CALLBACK_PATH && reqUrl.pathname !== AGY_CALLBACK_PATH) {
@@ -447,16 +529,16 @@ export async function loginWithBrowser(
     } catch (err) {
       fail(err);
     }
-  });
+  };
 
-  const startManualInput = () => {
+  const startManualInput = (currentRedirectUri: string) => {
     const reader = callbacks.onManualCodeInput
       ? () => callbacks.onManualCodeInput!()
       : callbacks.onPrompt
       ? () =>
           callbacks.onPrompt!({
             message: "Paste the redirected localhost callback URL (or authorization code)",
-            placeholder: `${redirectUri}?code=...&state=...`,
+            placeholder: `${currentRedirectUri}?code=...&state=...`,
           })
       : null;
     if (!reader) return;
@@ -473,32 +555,90 @@ export async function loginWithBrowser(
       });
   };
 
-  server.listen(CALLBACK_PORT, "127.0.0.1", () => {
-    const urlStr = authUrl.toString();
-    callbacks.onAuth?.({
-      url: urlStr,
-      instructions:
-        "Open the URL in your browser. Over SSH, forward port 51121 (ssh -L 51121:127.0.0.1:51121 <host>) or paste the callback URL.",
-    });
-    callbacks.onProgress?.(`Opening browser for Antigravity sign-in: ${urlStr}`);
-    if (callbacks.openBrowser ?? !callbacks.onAuth) {
-      openBrowser(urlStr);
+  const portCandidates = [CALLBACK_PORT, ...CALLBACK_FALLBACK_PORTS.filter((p) => p !== CALLBACK_PORT)];
+
+  for (const port of portCandidates) {
+    const candidateServer = http.createServer(requestHandler);
+    try {
+      await new Promise<void>((res, rej) => {
+        candidateServer.once("error", rej);
+        candidateServer.listen(port, () => {
+          candidateServer.removeListener("error", rej);
+          res();
+        });
+      });
+      server = candidateServer;
+      boundPort = port;
+      break;
+    } catch (err: unknown) {
+      try {
+        candidateServer.close();
+      } catch {}
+      if (err && typeof err === "object" && "code" in err && err.code === "EADDRINUSE") {
+        callbacks.onProgress?.(`Port ${port} is in use; trying fallback port...`);
+        continue;
+      }
+      fail(err);
+      return promise;
     }
-    startManualInput();
+  }
+
+  const resolvedClient = resolveOAuthClientCredentials();
+  redirectUri = callbacks.useOob
+    ? AGY_OOB_REDIRECT_URI
+    : resolveRedirectUri(resolvedClient, boundPort);
+
+  const authUrl = buildOAuthUrl({
+    clientId,
+    redirectUri,
+    state,
+    codeChallenge: challenge,
+    scopes: ANTIGRAVITY_SCOPES,
   });
 
-  server.on("error", (err) => {
+  if (!server) {
     if (callbacks.onManualCodeInput || callbacks.onPrompt) {
       const urlStr = authUrl.toString();
       callbacks.onAuth?.({
         url: urlStr,
-        instructions: `Port ${CALLBACK_PORT} is busy; open the URL and paste the redirected callback URL.`,
+        instructions: `All callback ports (${portCandidates.join(", ")}) are busy; open the URL and paste the redirected callback URL.`,
       });
-      startManualInput();
-      return;
+      callbacks.onProgress?.(`All callback ports busy; waiting for manual callback URL input...`);
+      startManualInput(redirectUri);
+      return promise;
     }
-    fail(new Error(`Failed to bind callback server on port ${CALLBACK_PORT}: ${err.message}`));
+    throw new Error(
+      `Failed to bind callback server on ports ${portCandidates.join(", ")}: All ports in use. Run '/agy login --paste' to sign in by pasting the callback URL.`
+    );
+  }
+
+  activeLoginServer = server;
+  activeLoginAbort = () => fail(new Error("Superseded by a new login attempt."));
+
+  // Auto-cleanup timeout: after 5 minutes, if sign-in hasn't completed, close server
+  timeoutId = setTimeout(() => {
+    fail(new Error("Antigravity login timed out after 5 minutes."));
+  }, 300_000);
+  timeoutId.unref?.();
+
+  server.on("error", (err) => {
+    fail(new Error(`Callback server error on port ${boundPort}: ${err.message}`));
   });
+
+  const urlStr = authUrl.toString();
+  callbacks.onAuth?.({
+    url: urlStr,
+    instructions: callbacks.useOob
+      ? "Sign in with Google. Copy the authorization code from https://antigravity.google/oauth-callback and paste it here."
+      : boundPort === CALLBACK_PORT
+      ? "Open the URL in your browser. Over SSH, forward port 51121 (ssh -L 51121:127.0.0.1:51121 <host>) or paste the callback URL."
+      : `Open the URL in your browser (callback port ${boundPort}). Over SSH, forward port ${boundPort} (ssh -L ${boundPort}:127.0.0.1:${boundPort} <host>) or paste the callback URL.`,
+  });
+  callbacks.onProgress?.(`Opening browser for Antigravity sign-in: ${urlStr}`);
+  if (callbacks.openBrowser ?? !callbacks.onAuth) {
+    openBrowser(urlStr);
+  }
+  startManualInput(redirectUri);
 
   return promise;
 }

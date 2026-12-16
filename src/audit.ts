@@ -12,7 +12,7 @@
  *    `codeassistclient.userAgent`/`GetCL`, `x-cloudaicompanion-trace-id`,
  *    `anthropic-beta`, request envelope keys (`project`, `request`, `userAgent`,
  *    `requestId`, `labels.cascade_id`), OAuth client pair
- *    (`884354919052-36trc1jjb3tguiac32ov6cod268c5blh` + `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`).
+ *    (`884354919052-…` + its paired `GOCSPX-…` secret, extracted at runtime from the local binary).
  *  - pi-ai `getAntigravityHeaders()` (live-verified: backend gates models on
  *    version, not `cl`; Go client sends `Accept-Encoding: gzip` and no `Accept`).
  */

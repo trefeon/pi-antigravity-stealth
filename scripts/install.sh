@@ -74,6 +74,23 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ "${PI_ANTIGRAVITY_ALLOW_PAUSED_INSTALL:-0}" != "1" ]]; then
+  cat >&2 <<'EOF'
+[PAUSED] pi-antigravity-stealth is paused due to Google account suspension risk (403 TOS_VIOLATION).
+Google actively bans accounts using third-party harnesses on Antigravity OAuth, and repeat violations
+after appeal result in permanent suspension. Fresh installations are blocked by default.
+
+Safe alternatives for OMP and Pi (Dec 16, 2026):
+  - Native google-ai-plan (personal Google AI Ultra @gmail.com only; 30-day pilot through Jan 9, 2027 in OMP, Pi, OpenCode, Hermes, OpenClaw, Amp, fx)
+  - Google AI Studio: GEMINI_API_KEY (provider: google)
+  - Google Cloud Vertex AI: gcloud auth application-default login (google-vertex / anthropic-vertex)
+  - Official Antigravity apps (Hub v2.41.1, agy CLI v1.5.30/1.5.32, IDE v2.10.0) for Free/Plus/Pro/Ultra/Team/PAYG
+
+To uninstall an existing copy, re-run with: --uninstall
+EOF
+  exit 1
+fi
+
 if ! have tar; then
   echo "Error: 'tar' is required to extract release archives." >&2
   exit 1
